@@ -22,7 +22,9 @@ Import-Module (Join-Path $PSScriptRoot 'WinPlusLeave\WinPlusLeave.psm1') -Force
 # One monitor per session. A second copy (a double logon trigger, a manual
 # start on top of the task) would lock twice and log everything double.
 $mutex = New-Object System.Threading.Mutex($false, 'Local\WinPlusLeave')
-if (-not $mutex.WaitOne(0)) {
+try { $owned = $mutex.WaitOne(0) }
+catch [System.Threading.AbandonedMutexException] { $owned = $true } # previous copy was killed
+if (-not $owned) {
     Write-Verbose 'WinPlusLeave is already running in this session.'
     exit 0
 }

@@ -86,13 +86,20 @@ $script = Join-Path $InstallDir 'WinPlusLeave.ps1'
 $taskAction = New-ScheduledTaskAction -Execute (Join-Path $env:WINDIR 'System32\conhost.exe') `
     -Argument ('--headless powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $script)
 $trigger = New-ScheduledTaskTrigger -AtLogOn
+# Also at every unlock: a laptop that only sleeps and wakes can go weeks without
+# a real logon. Should the monitor ever have died, unlocking brings it back; a
+# copy that is still running makes the new one step aside (the mutex).
+$unlockClass = Get-CimClass -Namespace 'ROOT\Microsoft\Windows\TaskScheduler' -ClassName 'MSFT_TaskSessionStateChangeTrigger'
+$unlock = New-CimInstance -CimClass $unlockClass -ClientOnly
+$unlock.StateChange = 8 # TASK_SESSION_UNLOCK
+$unlock.Enabled = $true
 $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
 # Parallel, not IgnoreNew: every signed-in user needs their own copy. The
 # monitor itself refuses a second copy inside the same session.
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances Parallel -StartWhenAvailable
-Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $taskAction -Trigger $trigger `
+Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -Action $taskAction -Trigger @($trigger, $unlock) `
     -Principal $principal -Settings $settings -Force `
     -Description 'WinPlusLeave: locks the workstation when the trusted USB key (e.g. a YubiKey) is removed.' | Out-Null
 Write-Host "Scheduled task '$TaskName' registered (at logon, every user)."

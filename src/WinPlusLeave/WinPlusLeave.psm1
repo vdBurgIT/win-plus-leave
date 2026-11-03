@@ -415,53 +415,90 @@ function Start-WplMonitor {
     }
 
     # EventType 2 = arrival, 3 = removal. Both matter: arrival starts arming.
-    Register-CimIndicationEvent -Query 'SELECT * FROM Win32_DeviceChangeEvent WHERE EventType = 2 OR EventType = 3' -SourceIdentifier $sourceId | Out-Null
+    # After sleep, hibernate or a WMI restart the subscription can silently go
+    # dead, so it is renewed on resume and after any error.
+    $subscribe = {
+        Unregister-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue
+        Get-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue | Remove-Event
+        try {
+            Register-CimIndicationEvent -Query 'SELECT * FROM Win32_DeviceChangeEvent WHERE EventType = 2 OR EventType = 3' -SourceIdentifier $sourceId -ErrorAction Stop | Out-Null
+        }
+        catch { & $log "event subscription failed, polling only: $($_.Exception.Message)" }
+    }
+    & $subscribe
+    $failing = $false
+    $lastLoop = Get-Date
     try {
         $now = $first
         while ($true) {
-            $step = Invoke-WplTick -Tick $tick -Now (Get-Date) -Present $now.Present -Config $Config
-            switch ($step.Event) {
-                'armed' {
-                    & $log ("armed on: " + (($now.Devices | ForEach-Object { $_.Name }) -join ', '))
-                    if ($Config.ShowNotifications -and -not $toldArmed) {
-                        Show-WplNotification -Title 'Win+Leave is watching your key' -Text 'Pull it out and walk away: your PC locks behind you.'
-                        $toldArmed = $true
+            # Nothing in one turn of the loop may end the monitor: a deadman
+            # switch that died at 10:00 quietly does nothing at 14:00. Any error
+            # is logged and the loop carries on; an error never fires the action.
+            try {
+                $loopStart = Get-Date
+                if (($loopStart - $lastLoop).TotalSeconds -gt ($Config.PollSeconds + 30)) {
+                    # The loop stood still: the PC slept or hibernated.
+                    & $log ("resumed after {0:N0}s, renewing the device subscription" -f ($loopStart - $lastLoop).TotalSeconds)
+                    & $subscribe
+                }
+                $lastLoop = $loopStart
+                $step = Invoke-WplTick -Tick $tick -Now (Get-Date) -Present $now.Present -Config $Config
+                switch ($step.Event) {
+                    'armed' {
+                        & $log ("armed on: " + (($now.Devices | ForEach-Object { $_.Name }) -join ', '))
+                        if ($Config.ShowNotifications -and -not $toldArmed) {
+                            Show-WplNotification -Title 'Win+Leave is watching your key' -Text 'Pull it out and walk away: your PC locks behind you.'
+                            $toldArmed = $true
+                        }
+                    }
+                    'fired' { & $log "trusted device removed: $($Config.Action)" }
+                    'suspended' {
+                        & $log ("the key came back by itself {0} times within {1} seconds of a lock, it looks faulty: pausing for {2} minutes" -f $step.Bounces.Count, $Config.BounceSeconds, $Config.CooldownMinutes)
+                        if ($Config.ShowNotifications) {
+                            Show-WplNotification -Title 'Win+Leave paused' -Text ("Your key keeps disconnecting by itself. Locking is paused for {0} minutes. Try another USB port or key." -f $Config.CooldownMinutes)
+                        }
+                    }
+                    'resumed' {
+                        & $log 'pause over: watching again'
+                        if ($Config.ShowNotifications) { Show-WplNotification -Title 'Win+Leave is back' -Text 'Plug your key in and it arms again.' }
                     }
                 }
-                'fired' { & $log "trusted device removed: $($Config.Action)" }
-                'suspended' {
-                    & $log ("the key came back by itself {0} times within {1} seconds of a lock, it looks faulty: pausing for {2} minutes" -f $step.Bounces.Count, $Config.BounceSeconds, $Config.CooldownMinutes)
-                    if ($Config.ShowNotifications) {
-                        Show-WplNotification -Title 'Win+Leave paused' -Text ("Your key keeps disconnecting by itself. Locking is paused for {0} minutes. Try another USB port or key." -f $Config.CooldownMinutes)
-                    }
+                if ($step.Fire) {
+                    try { Invoke-WplAction -Action $Config.Action }
+                    catch { & $log "action failed: $($_.Exception.Message)" }
                 }
-                'resumed' {
-                    & $log 'pause over: watching again'
-                    if ($Config.ShowNotifications) { Show-WplNotification -Title 'Win+Leave is back' -Text 'Plug your key in and it arms again.' }
-                }
-            }
-            if ($step.Fire) {
-                try { Invoke-WplAction -Action $Config.Action }
-                catch { & $log "action failed: $($_.Exception.Message)" }
-            }
-            $tick = $step
+                $tick = $step
 
-            # Waiting for a key to settle: look again every second so it arms
-            # on time. Otherwise the slow poll is only the safety net.
-            $timeout = $Config.PollSeconds
-            if ($tick.State -eq 'Disarmed' -and $tick.PresentSince) { $timeout = 1 }
-            $evt = Wait-Event -SourceIdentifier $sourceId -Timeout $timeout
-            if ($evt) {
-                # Windows raises a burst of events per device; drain them so one
-                # insertion is one check.
-                Get-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue | Remove-Event
+                # Waiting for a key to settle: look again every second so it arms
+                # on time. Otherwise the slow poll is only the safety net.
+                $timeout = $Config.PollSeconds
+                if ($tick.State -eq 'Disarmed' -and $tick.PresentSince) { $timeout = 1 }
+                $evt = Wait-Event -SourceIdentifier $sourceId -Timeout $timeout
+                if ($evt) {
+                    # Windows raises a burst of events per device; drain them so one
+                    # insertion is one check.
+                    Get-Event -SourceIdentifier $sourceId -ErrorAction SilentlyContinue | Remove-Event
+                }
+                $next = & $check
+                if ($tick.State -eq 'Armed' -and -not $next.Present -and $Config.DebounceMilliseconds -gt 0) {
+                    # A hub hiccup or a key re-enumerating after a touch can look
+                    # like a removal for a few hundred milliseconds. Look twice.
+                    Start-Sleep -Milliseconds $Config.DebounceMilliseconds
+                    $next = & $check
+                }
+                # Only a check that succeeded counts. A failed one keeps the last
+                # known answer, so a WMI hiccup can never look like a removal.
+                $now = $next
+                if ($failing) { & $log 'device check works again'; $failing = $false }
             }
-            $now = & $check
-            if ($tick.State -eq 'Armed' -and -not $now.Present -and $Config.DebounceMilliseconds -gt 0) {
-                # A hub hiccup or a key re-enumerating after a touch can look
-                # like a removal for a few hundred milliseconds. Look twice.
-                Start-Sleep -Milliseconds $Config.DebounceMilliseconds
-                $now = & $check
+            catch {
+                if (-not $failing) {
+                    & $log "check failed, retrying (the switch keeps running): $($_.Exception.Message)"
+                    $failing = $true
+                    & $subscribe
+                }
+                Start-Sleep -Seconds $Config.PollSeconds
+                $lastLoop = Get-Date
             }
         }
     }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 (2026-11-03)
+
+- **Fixed:** after a while it stopped locking. One failed device check (typically right after sleep or hibernate, while WMI is still waking up) ended the monitor, and nothing started it again until the next real sign-in. Now an error is logged and the monitor keeps running; a failed check never counts as a removal.
+- **Fixed:** after sleep the USB event subscription could go dead. It is renewed on resume and after an error.
+- **New:** the task also starts at every unlock, so a monitor that died anyway comes back the next time you unlock. Run `Install.ps1` (or the one-line install) again to get the new trigger.
+
 ## 1.1.0 (2026-09-24)
 
 - **Fixed:** testing it a few times in a row switched it off until the next sign-in. The safety breaker counted every lock; now it only counts *bounces*, a key that comes back by itself within 10 seconds of a lock (a faulty key or port). People take longer than that.
